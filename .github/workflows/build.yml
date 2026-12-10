@@ -1,0 +1,273 @@
+name: Build images
+
+# Builds the image variants for one ComfyUI release.
+# - Pull requests: builds cpu + cu130 and runs the smoke test, publishes nothing.
+# - Manual run or call from release-watch.yml: builds, tests, scans, signs and
+#   publishes to ghcr.io (and Docker Hub when DOCKERHUB_* is configured).
+
+on:
+  pull_request:
+    paths:
+      - Dockerfile
+      - docker/**
+      - scripts/**
+      - variants.json
+      - .github/workflows/build.yml
+  workflow_dispatch:
+    inputs:
+      comfyui_version:
+        description: ComfyUI release tag (for example v0.48.0) or "latest"
+        default: latest
+        type: string
+      variants:
+        description: Comma-separated variants, or "all"
+        default: all
+        type: string
+      publish:
+        description: Push the images
+        default: true
+        type: boolean
+  workflow_call:
+    inputs:
+      comfyui_version:
+        default: latest
+        type: string
+      variants:
+        default: all
+        type: string
+      publish:
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.event_name }}-${{ github.ref }}-${{ inputs.comfyui_version || 'latest' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      commit: ${{ steps.resolve.outputs.commit }}
+      newest: ${{ steps.resolve.outputs.newest }}
+      matrix: ${{ steps.resolve.outputs.matrix }}
+      publish: ${{ steps.resolve.outputs.publish }}
+      ghcr_image: ${{ steps.resolve.outputs.ghcr_image }}
+      default_variant: ${{ steps.resolve.outputs.default_variant }}
+      date: ${{ steps.resolve.outputs.date }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: resolve
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IN_VERSION: ${{ inputs.comfyui_version || 'latest' }}
+          IN_VARIANTS: ${{ github.event_name == 'pull_request' && 'cpu,cu130' || inputs.variants || 'all' }}
+          IN_PUBLISH: ${{ github.event_name != 'pull_request' && inputs.publish != false }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          mapfile -t args < <(PRINT_ARGS=1 scripts/build.sh cpu "${IN_VERSION}")
+          version="$(printf '%s\n' "${args[@]}" | sed -n 's/^COMFYUI_VERSION=//p')"
+          commit="$(printf '%s\n' "${args[@]}" | sed -n 's/^COMFYUI_COMMIT=//p')"
+          latest="$(PRINT_ARGS=1 scripts/build.sh cpu latest | sed -n 's/^COMFYUI_VERSION=//p')"
+          matrix="$(python3 - <<'PY'
+          import json, os
+          cfg = json.load(open("variants.json", encoding="utf-8"))
+          wanted = os.environ["IN_VARIANTS"].replace(" ", "")
+          names = [v["name"] for v in cfg["variants"]]
+          pick = names if wanted == "all" else wanted.split(",")
+          unknown = sorted(set(pick) - set(names))
+          if unknown:
+              raise SystemExit(f"unknown variants: {unknown}")
+          print(json.dumps({"variant": pick}))
+          PY
+          )"
+          newest=false
+          if [[ "${version}" == "${latest}" ]]; then newest=true; fi
+          {
+            echo "version=${version}"
+            echo "commit=${commit}"
+            echo "newest=${newest}"
+            echo "matrix=${matrix}"
+            echo "publish=${IN_PUBLISH}"
+            echo "ghcr_image=ghcr.io/${OWNER,,}/comfyui"
+            echo "default_variant=$(python3 -c 'import json; print(json.load(open("variants.json"))["default_variant"])')"
+            echo "date=$(date -u +%Y%m%d)"
+          } >> "${GITHUB_OUTPUT}"
+          echo "ComfyUI ${version} (${commit}), newest=${newest}, variants ${matrix}" >> "${GITHUB_STEP_SUMMARY}"
+
+  build:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      security-events: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      VARIANT: ${{ matrix.variant }}
+      GHCR_IMAGE: ${{ needs.prepare.outputs.ghcr_image }}
+      PUBLISH: ${{ needs.prepare.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free disk space (the GPU images are large)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
+          sudo docker image prune -af >/dev/null
+          df -h /
+
+      - name: Build arguments
+        id: args
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          {
+            echo "list<<ARGS"
+            PRINT_ARGS=1 scripts/build.sh "${VARIANT}" "${VERSION}" | grep -v '^--build-arg$'
+            echo "ARGS"
+          } >> "${GITHUB_OUTPUT}"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to ghcr.io
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Publish path: push by digest only (no tag yet). Tags are added after the
+      # smoke test passed, so a broken build never gets a tag.
+      - name: Build and push by digest
+        id: build
+        if: env.PUBLISH == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          build-args: ${{ steps.args.outputs.list }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=MIT AND GPL-3.0-only
+          outputs: type=image,name=${{ env.GHCR_IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          provenance: mode=max
+          sbom: true
+
+      - name: Build for testing only
+        if: env.PUBLISH != 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          build-args: ${{ steps.args.outputs.list }}
+          load: true
+          tags: comfyui:test
+
+      - name: Image under test
+        id: image
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          if [[ "${PUBLISH}" == "true" ]]; then
+            # The builder keeps its own copy of every layer; drop it before pulling
+            # the pushed image so the runner disk holds only one copy.
+            docker buildx prune --all --force >/dev/null
+            ref="${GHCR_IMAGE}@${DIGEST}"
+            docker pull --quiet "${ref}"
+          else
+            ref="comfyui:test"
+          fi
+          echo "ref=${ref}" >> "${GITHUB_OUTPUT}"
+          docker image ls --format '{{.Repository}}:{{.Tag}} {{.Size}}' | head -5
+          df -h /
+
+      - name: Smoke test (CPU)
+        run: scripts/smoke-test.sh "${{ steps.image.outputs.ref }}"
+
+      - name: Vulnerability scan (Trivy)
+        if: env.PUBLISH == 'true'
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.image.outputs.ref }}
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          format: sarif
+          output: trivy-${{ matrix.variant }}.sarif
+          timeout: 30m0s
+
+      - name: Upload scan results
+        if: env.PUBLISH == 'true'
+        uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+        with:
+          sarif_file: trivy-${{ matrix.variant }}.sarif
+          category: trivy-${{ matrix.variant }}
+
+      - name: Tag and publish
+        id: publish
+        if: env.PUBLISH == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          NEWEST: ${{ needs.prepare.outputs.newest }}
+          DEFAULT_VARIANT: ${{ needs.prepare.outputs.default_variant }}
+          DATE: ${{ needs.prepare.outputs.date }}
+          DOCKERHUB_IMAGE: ${{ vars.DOCKERHUB_IMAGE }}
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          suffixes=("${VERSION}-${VARIANT}" "${VERSION}-${VARIANT}-${DATE}")
+          if [[ "${NEWEST}" == "true" ]]; then suffixes+=("${VARIANT}"); fi
+          if [[ "${VARIANT}" == "${DEFAULT_VARIANT}" ]]; then
+            suffixes+=("${VERSION}")
+            if [[ "${NEWEST}" == "true" ]]; then suffixes+=("latest"); fi
+          fi
+
+          images=("${GHCR_IMAGE}")
+          if [[ -n "${DOCKERHUB_IMAGE}" && -n "${DOCKERHUB_USERNAME}" && -n "${DOCKERHUB_TOKEN}" ]]; then
+            echo "${DOCKERHUB_TOKEN}" | docker login docker.io -u "${DOCKERHUB_USERNAME}" --password-stdin
+            images+=("docker.io/${DOCKERHUB_IMAGE}")
+          else
+            echo "Docker Hub not configured; publishing to ghcr.io only."
+          fi
+
+          tag_args=()
+          for image in "${images[@]}"; do
+            for s in "${suffixes[@]}"; do tag_args+=(-t "${image}:${s}"); done
+          done
+          docker buildx imagetools create "${tag_args[@]}" "${GHCR_IMAGE}@${DIGEST}"
+
+          printf '%s\n' "${images[@]}" > published-images.txt
+          {
+            echo "### ${VARIANT}"
+            echo "digest \`${DIGEST}\`"
+            for image in "${images[@]}"; do for s in "${suffixes[@]}"; do echo "- \`${image}:${s}\`"; done; done
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        if: env.PUBLISH == 'true'
+
+      - name: Sign (keyless, GitHub OIDC)
+        if: env.PUBLISH == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          while read -r image; do
+            cosign sign --yes "${image}@${DIGEST}"
+          done < published-images.txt

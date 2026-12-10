@@ -1,0 +1,65 @@
+name: Release watch
+
+# Once a day: build the newest ComfyUI release if it has no image yet.
+# Once a week: rebuild the newest release anyway, to pick up base image and
+# library security fixes (the dated tag keeps every rebuild addressable).
+
+on:
+  schedule:
+    - cron: "23 5 * * *"
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if the image exists
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: check
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OWNER: ${{ github.repository_owner }}
+          FORCE: ${{ inputs.force == true || github.event.schedule == '41 4 * * 1' }}
+        run: |
+          set -euo pipefail
+          version="$(PRINT_ARGS=1 scripts/build.sh cpu latest | sed -n 's/^COMFYUI_VERSION=//p')"
+          default="$(python3 -c 'import json; print(json.load(open("variants.json"))["default_variant"])')"
+          ref="ghcr.io/${OWNER,,}/comfyui:${version}-${default}"
+          if [[ "${FORCE}" == "true" ]]; then
+            build=true; reason="forced rebuild"
+          elif docker buildx imagetools inspect "${ref}" >/dev/null 2>&1; then
+            build=false; reason="${ref} exists"
+          else
+            build=true; reason="${ref} missing"
+          fi
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+          echo "build=${build}" >> "${GITHUB_OUTPUT}"
+          echo "ComfyUI ${version}: build=${build} (${reason})" | tee -a "${GITHUB_STEP_SUMMARY}"
+
+  build:
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      security-events: write
+    uses: ./.github/workflows/build.yml
+    with:
+      comfyui_version: ${{ needs.check.outputs.version }}
+      variants: all
+      publish: true
+    secrets: inherit

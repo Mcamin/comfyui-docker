@@ -1,0 +1,37 @@
+name: Lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: hadolint
+        run: docker run --rm -i hadolint/hadolint:v2.16.1 hadolint - < Dockerfile
+      - name: shellcheck
+        run: shellcheck docker/*.sh scripts/*.sh
+      - name: actionlint
+        run: docker run --rm -v "${PWD}:/repo" -w /repo rhysd/actionlint:1.7.12 -color
+      - name: variants.json
+        run: |
+          python3 - <<'PY'
+          import json
+          cfg = json.load(open("variants.json", encoding="utf-8"))
+          names = [v["name"] for v in cfg["variants"]]
+          assert len(names) == len(set(names)), "duplicate variant names"
+          assert cfg["default_variant"] in names, "default_variant is not a variant"
+          for v in cfg["variants"]:
+              for key in ("name", "torch", "index_url", "apt_packages", "gpus", "requires"):
+                  assert key in v, f"{v.get('name')}: missing {key}"
+              assert v["index_url"].startswith("https://download.pytorch.org/whl/"), v["name"]
+          print("variants.json OK:", ", ".join(names))
+          PY
