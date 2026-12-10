@@ -231,7 +231,24 @@ jobs:
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           set -euo pipefail
-          suffixes=("${VERSION}-${VARIANT}" "${VERSION}-${VARIANT}-${DATE}")
+
+          tag_exists() {
+            local out
+            if out="$(docker buildx imagetools inspect --raw "$1" 2>&1)"; then return 0; fi
+            if [[ "${out}" == *": not found"* ]]; then return 1; fi
+            echo "::error::cannot check whether $1 exists: ${out}"
+            exit 1
+          }
+
+          # A dated tag never moves: a second build on the same day gets .2, .3, ...
+          dated="${VERSION}-${VARIANT}-${DATE}"
+          n=1
+          while tag_exists "${GHCR_IMAGE}:${dated}"; do
+            n=$((n + 1))
+            dated="${VERSION}-${VARIANT}-${DATE}.${n}"
+          done
+
+          suffixes=("${VERSION}-${VARIANT}" "${dated}")
           if [[ "${NEWEST}" == "true" ]]; then suffixes+=("${VARIANT}"); fi
           if [[ "${VARIANT}" == "${DEFAULT_VARIANT}" ]]; then
             suffixes+=("${VERSION}")
