@@ -27,6 +27,7 @@ docker run -d --name comfyui --gpus all -p 8188:8188 \
 ```
 
 Then open http://localhost:8188. The folders must be writable by uid 1000 (see [Folders and permissions](#folders-and-permissions)).
+The same images are on Docker Hub as `madevhq/comfyui`.
 
 ## Pick your image
 
@@ -46,7 +47,7 @@ PyTorch 2.14.1 and Python 3.13 on Debian 13 (trixie) in every variant. The exact
 
 ## Tags
 
-Images are published to `ghcr.io/mcamin/comfyui` and Docker Hub `madtomy/comfy-ui`. Same tags on both.
+Images are published to `ghcr.io/mcamin/comfyui` and Docker Hub `madevhq/comfyui`. Same tags on both.
 
 | Tag | Points to | Moves? |
 | :-- | :-- | :-- |
@@ -55,6 +56,8 @@ Images are published to `ghcr.io/mcamin/comfyui` and Docker Hub `madtomy/comfy-u
 | `<version>`, e.g. `v0.48.0` | that release, `cu130` | on rebuilds |
 | `<version>-<variant>`, e.g. `v0.48.0-rocm` | that release and variant | on rebuilds |
 | `<version>-<variant>-<date>`, e.g. `v0.48.0-rocm-20261210` | one specific build | never |
+
+A second build of the same release on the same day gets `.2`, `.3`, … appended to the dated tag (`v0.48.0-rocm-20261210.2`).
 
 New ComfyUI releases are picked up within a day. The newest release is also rebuilt once a week to include
 security fixes of the base image and libraries; pin a dated tag or a digest if you need a build that never changes.
@@ -122,7 +125,7 @@ what `group_add` does. The render group ID differs between distributions, so loo
 | `/opt/ComfyUI/output` | generated files |
 | `/opt/ComfyUI/user` | settings, saved workflows, database |
 | `/opt/ComfyUI/custom_nodes` | custom nodes |
-| `/home/comfy/.cache` | optional: Hugging Face and pip caches |
+| `/home/comfy/.cache` | optional: pip and Hugging Face caches (makes reinstalling custom node requirements fast) |
 
 The container runs as uid 1000 / gid 1000. Give the host folders to that user:
 
@@ -147,15 +150,84 @@ To keep an existing model layout (for example from Automatic1111), mount your ow
 Arguments after the image name are passed to ComfyUI as well, e.g. `docker run … ghcr.io/mcamin/comfyui:latest --enable-manager`.
 Run `docker run --rm ghcr.io/mcamin/comfyui:cpu --help` for all ComfyUI options.
 
-## Custom nodes and ComfyUI-Manager
+## ComfyUI-Manager and custom nodes
 
-ComfyUI-Manager is installed but off by default. Turn it on with `--enable-manager` (in `CLI_ARGS` or as an argument).
+[ComfyUI-Manager](https://github.com/Comfy-Org/ComfyUI-Manager) is installed in every image (the `comfyui_manager`
+package that ComfyUI itself requires), but it is off by default. This Compose file turns it on and keeps
+everything it installs:
 
-Custom nodes are installed into the image's Python environment. `torch`, `torchvision` and `torchaudio` stay
-pinned to the image's builds (`PIP_CONSTRAINT`), so a custom node cannot replace them with a build for another
-GPU. A node that needs a different PyTorch version fails to install with a clear error instead.
-Packages installed at runtime are lost when the container is recreated; set
-`COMFYUI_INSTALL_CUSTOM_NODE_REQUIREMENTS=true` to reinstall them on every start.
+```yaml
+services:
+  comfyui:
+    image: ghcr.io/mcamin/comfyui:latest
+    ports:
+      - "127.0.0.1:8188:8188"   # local only, see the security note below
+    environment:
+      CLI_ARGS: --enable-manager
+      COMFYUI_INSTALL_CUSTOM_NODE_REQUIREMENTS: "true"
+    volumes:
+      - ./comfyui/models:/opt/ComfyUI/models
+      - ./comfyui/input:/opt/ComfyUI/input
+      - ./comfyui/output:/opt/ComfyUI/output
+      - ./comfyui/user:/opt/ComfyUI/user
+      - ./comfyui/custom_nodes:/opt/ComfyUI/custom_nodes
+      - comfyui-cache:/home/comfy/.cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped
+
+volumes:
+  comfyui-cache:
+```
+
+What each part is for:
+
+- `CLI_ARGS: --enable-manager` turns the Manager on.
+- `custom_nodes`: nodes installed with the Manager are saved here and survive a new image.
+- `user`: the Manager keeps its settings and snapshots in `user/__manager/`, next to your ComfyUI settings.
+- `COMFYUI_INSTALL_CUSTOM_NODE_REQUIREMENTS: "true"`: the Python packages that nodes need are installed into the
+  container, not into a volume, so they are gone when the container is recreated (for example after pulling a
+  new tag). With this setting the container reinstalls them on every start.
+- `comfyui-cache`: keeps the download cache (uv, which the Manager also uses), so that reinstall takes seconds
+  instead of downloading everything again.
+
+`torch`, `torchvision` and `torchaudio` stay pinned to the image's builds (`PIP_CONSTRAINT`), so a custom node
+cannot replace them with a build for another GPU. A node that needs a different PyTorch version fails to
+install with a clear error instead.
+
+**What the Manager may do.** Inside a container ComfyUI listens on `0.0.0.0`, which the Manager treats as a
+public server. With its default settings (`security_level = normal`, `network_mode = public`) you can install,
+disable and uninstall released versions of nodes from the [Comfy Registry](https://registry.comfy.org) and
+restart ComfyUI. Blocked are nightly versions, "Update all", model downloads, installs from a git URL or pip,
+and restoring snapshots.
+
+Versions that the Comfy Registry has *flagged* are blocked as well, and that includes current releases of
+popular packs such as KJNodes, VideoHelperSuite and rgthree. The Manager log then says "Installation of this
+flagged CNR version is blocked". To allow a pack you trust, add its registry ID (for example `comfyui-kjnodes`)
+as a line to `user/__manager/nodepack-whitelist.list`; this takes effect without a restart.
+
+If only you can reach this ComfyUI (localhost, VPN, or a reverse proxy with a login), you can unlock updates,
+nightly versions and model downloads in `user/__manager/config.ini`:
+
+```ini
+[default]
+network_mode = personal_cloud
+```
+
+Add `allow_git_url_install = True` and `allow_pip_install = True` there to also allow installs from a git URL
+and pip, or `allow_flagged_nodepack_install = True` to allow all flagged versions. Restart the container after
+editing the file.
+
+**Security.** Custom nodes are code from the internet and run with the rights of the container. ComfyUI has no
+login of its own, so anyone who can open the page can install nodes through the Manager. Do not publish port
+8188 to the internet; put a reverse proxy with authentication in front of it, or keep it on localhost or a VPN.
+
+"Update ComfyUI" in the Manager does not apply to these images: pull a newer tag instead (see [Updating](#updating)).
 
 ## Updating
 
@@ -172,15 +244,17 @@ cosign verify ghcr.io/mcamin/comfyui:latest \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-Each image also carries an SBOM and build provenance:
+The same command works for `madevhq/comfyui:latest` on Docker Hub. Each image also carries an SBOM and build provenance:
 
 ```bash
 docker buildx imagetools inspect ghcr.io/mcamin/comfyui:latest --format '{{ json .SBOM }}'
 ```
 
-## Migrating from `madtomy/comfy-ui` v0.20.1 and older
+## Migrating from `madtomy/comfy-ui`
 
-The older hand-built images on Docker Hub (`madtomy/comfy-ui:v0.20.1`, `latest` before 2026-12) worked differently:
+These images replace the older hand-built ones on Docker Hub (`madtomy/comfy-ui`, last release v0.20.1).
+Those stay available unchanged, but new releases are published only to `madevhq/comfyui` and
+`ghcr.io/mcamin/comfyui`. The old images worked differently:
 
 | | Old images | These images |
 | :-- | :-- | :-- |
@@ -189,6 +263,9 @@ The older hand-built images on Docker Hub (`madtomy/comfy-ui:v0.20.1`, `latest` 
 | update on start | `COMFYUI_UPDATE_ON_START=true` | not supported, pull a new tag |
 | cache folder | `/root/.cache` | `/home/comfy/.cache` |
 | custom node requirements | installed on start by default | off by default (`COMFYUI_INSTALL_CUSTOM_NODE_REQUIREMENTS=true`) |
+| ComfyUI-Manager | git clone in `custom_nodes/ComfyUI-Manager` | built in, `--enable-manager` |
+
+With `--enable-manager`, ComfyUI ignores an old `ComfyUI-Manager` folder in `custom_nodes`, so you can delete it.
 
 ## Building it yourself
 
