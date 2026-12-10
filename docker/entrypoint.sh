@@ -4,7 +4,9 @@
 # - Warns about folders that the container user cannot write to.
 # - Optionally installs the requirements of mounted custom nodes
 #   (COMFYUI_INSTALL_CUSTOM_NODE_REQUIREMENTS=true). torch, torchvision and
-#   torchaudio stay pinned through PIP_CONSTRAINT.
+#   torchaudio stay pinned through UV_CONSTRAINT / PIP_CONSTRAINT. Uses uv
+#   (a ComfyUI-Manager dependency) so it shares the Manager's download cache in
+#   ~/.cache/uv; mount /home/comfy/.cache to make restarts fast.
 # - Prints the PyTorch build and the GPUs it can see.
 # - Starts ComfyUI. Arguments that start with "-" are passed to main.py;
 #   anything else is executed as a command instead.
@@ -27,10 +29,17 @@ done
 
 if [[ "${COMFYUI_INSTALL_CUSTOM_NODE_REQUIREMENTS:-false}" == "true" ]]; then
   if [[ -w /opt/venv/lib ]]; then
+    if python -c 'import uv' 2>/dev/null; then
+      installer=(python -m uv pip install --python /opt/venv/bin/python)
+    else
+      installer=(python -m pip install)
+    fi
+    started=${SECONDS}
     while IFS= read -r req; do
       log "Installing custom node requirements: ${req#"${ROOT}/"}"
-      python -m pip install --no-cache-dir -r "${req}" || log "WARNING: failed to install ${req#"${ROOT}/"}"
+      "${installer[@]}" -r "${req}" || log "WARNING: failed to install ${req#"${ROOT}/"}"
     done < <(find "${ROOT}/custom_nodes" -mindepth 2 -maxdepth 2 -type f -name requirements.txt | sort)
+    log "Custom node requirements done in $((SECONDS - started)) s"
   else
     log "WARNING: /opt/venv is not writable by uid $(id -u); skipping custom node requirements."
   fi

@@ -150,6 +150,7 @@ ENV PATH="/opt/venv/bin:${PATH}" \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_CONSTRAINT=/opt/venv/torch-constraints.txt \
     UV_CONSTRAINT=/opt/venv/torch-constraints.txt \
+    UV_LINK_MODE=copy \
     HOME=/home/comfy \
     NVIDIA_VISIBLE_DEVICES=all \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility \
