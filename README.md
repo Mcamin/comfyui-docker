@@ -236,7 +236,8 @@ inside a running container is what makes other images break after a restart.
 
 ## Verifying an image
 
-Images are signed with [cosign](https://github.com/sigstore/cosign) keyless signing in GitHub Actions:
+Images are signed with [cosign](https://github.com/sigstore/cosign) keyless signing in GitHub Actions. Verifying needs
+cosign 3 or newer (cosign 2 cannot read the signature format and reports "no signatures found"):
 
 ```bash
 cosign verify ghcr.io/mcamin/comfyui:latest \
