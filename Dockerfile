@@ -49,13 +49,17 @@ RUN test -n "${COMFYUI_VERSION}" && test -n "${COMFYUI_COMMIT}" \
  && test -n "${VARIANT}" && test -n "${TORCH_VERSION}" && test -n "${TORCH_INDEX_URL}"
 
 # The release tag must point at the expected commit; .git is removed so the
-# image cannot update itself and every tag stays what it says.
+# image cannot update itself and every tag stays what it says. Every folder
+# that users mount must exist in the image: Docker gives a new named volume
+# the owner of the folder it is mounted on, and a missing folder means root.
 RUN git clone --depth 1 --branch "${COMFYUI_VERSION}" "${COMFYUI_REPO}" /opt/ComfyUI \
  && actual="$(git -C /opt/ComfyUI rev-parse HEAD)" \
  && if [ "${actual}" != "${COMFYUI_COMMIT}" ]; then \
       echo "tag ${COMFYUI_VERSION} is ${actual}, expected ${COMFYUI_COMMIT}" >&2; exit 1; \
     fi \
- && rm -rf /opt/ComfyUI/.git
+ && rm -rf /opt/ComfyUI/.git \
+ && mkdir -p /opt/ComfyUI/models /opt/ComfyUI/input /opt/ComfyUI/output \
+             /opt/ComfyUI/user /opt/ComfyUI/custom_nodes
 
 RUN uv venv --python /usr/local/bin/python /opt/venv
 
@@ -130,8 +134,11 @@ RUN apt-get update \
       ${APT_PACKAGES} \
  && rm -rf /var/lib/apt/lists/*
 
+# ~/.cache is created here for the same reason as the folders above (pip's
+# cache for custom node requirements, Hugging Face downloads).
 RUN groupadd --gid "${GID}" comfy \
- && useradd --uid "${UID}" --gid "${GID}" --create-home --shell /bin/bash comfy
+ && useradd --uid "${UID}" --gid "${GID}" --create-home --shell /bin/bash comfy \
+ && install -d -o "${UID}" -g "${GID}" /home/comfy/.cache
 
 COPY --from=builder --chown=${UID}:${GID} /opt/venv /opt/venv
 COPY --from=builder --chown=${UID}:${GID} /opt/ComfyUI /opt/ComfyUI
