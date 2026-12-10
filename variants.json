@@ -1,0 +1,40 @@
+{
+  "comfyui_repo": "https://github.com/Comfy-Org/ComfyUI.git",
+  "comfyui_github": "Comfy-Org/ComfyUI",
+  "python_version": "3.13",
+  "default_variant": "cu130",
+  "variants": [
+    {
+      "name": "cu130",
+      "torch": "2.14.1",
+      "index_url": "https://download.pytorch.org/whl/cu130",
+      "apt_packages": "",
+      "gpus": "NVIDIA RTX 20 series and newer (Turing to Blackwell)",
+      "requires": "NVIDIA driver 580 or newer + NVIDIA Container Toolkit"
+    },
+    {
+      "name": "cu126",
+      "torch": "2.14.1",
+      "index_url": "https://download.pytorch.org/whl/cu126",
+      "apt_packages": "",
+      "gpus": "Older NVIDIA cards (GTX 9/10/16 series, Volta); RTX 20-40 run with a ComfyUI warning; no RTX 50",
+      "requires": "NVIDIA driver 525 or newer + NVIDIA Container Toolkit"
+    },
+    {
+      "name": "rocm",
+      "torch": "2.14.1",
+      "index_url": "https://download.pytorch.org/whl/rocm7.2",
+      "apt_packages": "libatomic1 libnuma1 libdrm2 libdrm-amdgpu1",
+      "gpus": "AMD GPUs supported by ROCm 7.2 (Radeon RX 7000/9000, Radeon Pro, Instinct)",
+      "requires": "amdgpu kernel driver; /dev/kfd and /dev/dri passed to the container"
+    },
+    {
+      "name": "cpu",
+      "torch": "2.14.1",
+      "index_url": "https://download.pytorch.org/whl/cpu",
+      "apt_packages": "",
+      "gpus": "None, CPU only (slow; meant for testing and CI)",
+      "requires": "Nothing"
+    }
+  ]
+}
